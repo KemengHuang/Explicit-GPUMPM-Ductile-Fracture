@@ -1,3 +1,17 @@
-Output
-build
+# Build artifacts
+build/
+winbuild/
+out/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+*.dir/
 
+# Simulation output
+Output/
+
+# IDE / editor
+.vs/
+.vscode/
+*.user
+*.suo

@@ -10,7 +10,9 @@ cmake_policy(SET CMP0069 NEW)
 
 # Project settings
 set(CMAKE_BUILD_TYPE "Release" CACHE STRING "Choose Release or Debug")
-set(CUDA_ARCHITECTURES 86)  # SM86 for Ampere architecture (RTX 30xx series)
+# Target CUDA architecture, overridable on the command line
+# (e.g. -DCUDA_ARCHITECTURES=89). SM86 = Ampere (RTX 30xx series).
+set(CUDA_ARCHITECTURES 86 CACHE STRING "Target CUDA architectures")
 
 # Initialize project with C++ and CUDA languages
 project(gpu_mpm LANGUAGES CXX CUDA)
@@ -103,13 +105,9 @@ target_compile_definitions(gmpm PRIVATE
 # Library Linking
 # =============================================================================
 
-# Link CUDA libraries
+# Link CUDA libraries (only the runtime is used; thrust is header-only)
 target_link_libraries(gmpm PRIVATE
     CUDA::cudart      # CUDA runtime library
-    CUDA::cublas      # CUDA BLAS library
-    CUDA::cusolver    # CUDA solver library
-    CUDA::cusparse    # CUDA sparse matrix library
-    CUDA::cufft       # CUDA FFT library
 )
 
 # Link graphics and math libraries
