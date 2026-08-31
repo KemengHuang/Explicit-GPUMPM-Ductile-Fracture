@@ -41,6 +41,7 @@ public:
 
 	std::vector<vector3T>	h_pos;
 	unsigned int	numParticle;
+	unsigned int firstGroupParticleCount = 0;
 private:
 	unsigned int			_currentFrame;
 	T	        _currentTime;
@@ -62,8 +63,10 @@ private:
 	unsigned long long*	d_keyTable;
 	int*	d_valTable;
 
-	// Shared scratch buffer, 18 * numParticle scalars; used as the staging
-	// area for F (scalars [0, 9n)) and B (scalars [9n, 18n)) during G2P.
+	// Alternate F/B backing store used by the G2P pointer double buffer.
 	T*	d_memTrunk;
 	T _dtDefault;
+	cudaEvent_t _cflStart;
+	cudaEvent_t _cflEnd;
+	bool _timingEventsCreated = false;
 };

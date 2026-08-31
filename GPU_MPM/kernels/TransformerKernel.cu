@@ -132,7 +132,6 @@ void  DomainTransformer::establishParticleGridMapping() {
     const unsigned int blockNum = (_numParticle + threadNum - 1) / threadNum;
 
 
-    CUDA_SAFE_CALL(cudaMemset(d_marks, 0, sizeof(int) * _numParticle));
     markCellBoundary << <blockNum, threadNum >> > (_numParticle, d_offsets, d_marks);
 
 	if (_numParticle < pretype_threshold) {
@@ -146,8 +145,6 @@ void  DomainTransformer::establishParticleGridMapping() {
     markBlockOffset << <blockNum, threadNum >> > (_numParticle, d_particle2cell, d_cell2particle);
    
     // page-based
-    CUDA_SAFE_CALL(cudaMemset((d_marks), 0, sizeof(int) * _numParticle));
-
     markPageBoundary << <blockNum, threadNum >> > (_numParticle, d_offsets, d_marks);
 	if (_numParticle < pretype_threshold) {
 		In_Prefix_Sum_Int(d_marks, d_particle2page, _numParticle);
@@ -162,8 +159,8 @@ void  DomainTransformer::establishParticleGridMapping() {
 }
 
 void  DomainTransformer::establishHashmap() {
-    CUDA_SAFE_CALL(cudaMemset(d_keyTable, 0xffffffffffffffff, sizeof(unsigned long long) * _tableSize));
-    CUDA_SAFE_CALL(cudaMemset(d_valTable, 0xffffffffffffffff, sizeof(int) * _tableSize));
+    CUDA_SAFE_CALL(cudaMemset(d_keyTable, 0xff, sizeof(unsigned long long) * _tableSize));
+    CUDA_SAFE_CALL(cudaMemset(d_valTable, 0xff, sizeof(int) * _tableSize));
 
     const unsigned int threadNum = 512;
     const unsigned int blockNum = (_numPage + threadNum - 1) / threadNum;

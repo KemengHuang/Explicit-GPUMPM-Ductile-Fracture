@@ -6,31 +6,35 @@ All 9-component attributes are stored component-major: `arr[parid + component * 
 
 | Member | Meaning | Components |
 |---|---|---|
-| `d_F` | deformation gradient | 9 |
-| `d_B` | APIC affine matrix | 9 |
+| `d_F` / `d_nextF` | active/inactive deformation-gradient buffers (pointer-swapped after G2P) | 9 |
+| `d_B` / `d_nextB` | active/inactive APIC affine buffers (pointer-swapped after G2P) | 9 |
 | `d_contribution` (held by the integrator; kernel parameter name `d_sigma`) | stress contribution P.F^T.V | 9 |
-| `d_phase_C` / `d_phase_C_sort` | phase field, storage order / sorted order | 1 |
+| `d_phase_C` / `d_phase_C_sort` | active/inactive phase buffers (pointer-swapped after G2P) | 1 |
 | `d_maxPsi` | history maximum of tensile elastic energy (fracture driving force) | 1 |
 | `d_g` / `d_alpha` | degradation function value / equivalent plastic strain | 1 |
 | `d_vol` | current volume = vol0 . det(F) | 1 |
 | `d_FP` | phase-field Poisson coefficient 4.L0.(1-theta).maxPsi/G_c + 1 | 1 |
-| `d_pos` / `d_orderedVel` etc. | position/velocity/mass/color | 3/3/1/1 |
+| `d_pos` / `d_orderedVel` etc. | position/velocity/mass | 3/3/1 |
+| `d_color` | packed RGBA, GUI builds only (`GMPM_HEADLESS=0`) | 1 |
 | `cell_id` | 64-bit morton key (see section 3) | 1 |
 | `d_indices` / `d_indexTrans` | sorted -> mass index / sorted -> storage index | 1 |
 | `d_smallestNodeIndex` | smallest node of each particle's 3x3x3 neighborhood (int3) | — |
 
-## 2. d_memTrunk contract (allocated by MPMSimulator, `18 * numParticle` scalars)
+## 2. G2P double buffers and sorting scratch
 
-The only layout in use (APIC), staging for G2P followed by D2D copies:
+`d_memTrunk` is allocated by `MPMSimulator` (`18 * numParticle` scalars) and is the
+alternate backing store for F/B:
 
 ```
-[0,     9n)  -> new F staging
-[9n,   18n)  -> new B staging
+[0,     9n)  -> one F buffer
+[9n,   18n)  -> one B buffer
 ```
 
-The sorting pipeline (sort_by_offsets/reorder) also reuses it as scratch via
-`unsigned long long*` / `int*` casts. **Before resizing it, check both the G2P
-write-back and the sorting usage.**
+The other F/B pair is owned by `Particles`. G2P always writes the inactive pair and
+the host swaps `d_F/d_nextF` and `d_B/d_nextB`; no full-array write-back copy occurs.
+Sorting never aliases these buffers. It owns `d_sortScratch`, sized for one 64-bit key
+and one 32-bit index per particle, and also reuses that allocation for scalar-history
+reordering. Positions similarly ping-pong between `d_pos` and `d_orderedPos`.
 
 ## 3. Morton key / hash table / page layout
 
@@ -64,13 +68,14 @@ equivalent cell-indexed form).
 | ch7 | phase field, three states: sum(w.c) after P2G -> normalized c after updateGrid -> CG increment dc after update_grid_phase | P2G / updateGrid / CG | G2P_APIC |
 | ch8 | sum of interpolation weights (normalization denominator) | P2G_APIC | updateGrid |
 | ch9 | activity tag (+0.01 per contribution; >1e-6 = active) | P2G_APIC | updateGrid |
-| ch10 | phase-field equation right-hand side | volP2G_APIC | CG (copied to d_grid_r) |
-| ch11 | CG Jacobi preconditioner diagonal | preConditionP2G_APIC | precondition_subd |
+| ch10 | phase-field equation right-hand side | phaseFieldP2G_APIC | CG (copied to d_grid_r) |
+| ch11 | CG Jacobi preconditioner diagonal | phaseFieldP2G_APIC (once per step) | precondition_subd |
 | ch12-14 | **unused** (reserved) | — | — |
 
 The CG dense vectors (`d_grid_r/mr/s/q/x/temp`, SPGrid members) are indexed
-`page_idx*64 + cell`, which differs from the channel layout — AxG2P_APIC /
-AxP2G_APIC read/write `grid_s`/`grid_q` with that index directly.
+`page_idx*64 + cell`, which differs from the channel layout.
+`applyPhaseFieldOperator` reads `grid_s`, computes the former G2P gradient in registers,
+and writes `grid_q` with that dense index.
 
 ## 5. Prefix-sum buffers
 
@@ -89,3 +94,15 @@ mass/weight. In float builds such values underflow to exactly 0 and division
 produces inf/NaN (double stays representable). `updateGrid_kernel` therefore
 zeroes velocity/phase on cells with `mass <= 1e-30` and skips the `C/W`
 normalization when `W <= 1e-30`. See known-issues.md for the full diagnosis.
+
+## 7. CUDA-OpenGL output boundary
+
+GUI mode allocates OpenGL position/color VBOs once and registers them with CUDA using
+`cudaGraphicsGLRegisterBuffer`. After a simulation step it maps both resources, copies
+`Particles::d_pos` and `Particles::d_color` device-to-device, and unmaps before the GL
+draw. The VAO consumes positions as three scalars (GL converts double attributes to the
+shader's `vec3`) and colors as normalized four-byte RGBA. There is no persistent host
+color array and no per-frame `glBufferData` upload.
+
+Headless mode does not allocate or compile `d_color`; only an explicit final diagnostic
+copy of positions reaches host memory.

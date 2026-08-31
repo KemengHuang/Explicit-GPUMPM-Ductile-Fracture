@@ -67,8 +67,9 @@ void SPGrid::SPGrid_MEM_Free() {
     CUDA_SAFE_CALL(cudaFree(d_grid_q));
     CUDA_SAFE_CALL(cudaFree(d_grid_x));
 }
-void SPGrid::clear() {
-    unsigned long long int totalSize = sizeof(CH_STRUCT) * _width * _height * _depth * _memoryScale;
-    CUDA_SAFE_CALL(cudaMemset(d_grid, 0, totalSize));
+void SPGrid::clear(const int numPages) {
+    // Sparse page ids are rebuilt densely in [0, numPages), so pages outside
+    // that range cannot be touched during this step.
+    CUDA_SAFE_CALL(cudaMemset(d_grid, 0, static_cast<size_t>(numPages) * MEMOFFSET));
 }
 

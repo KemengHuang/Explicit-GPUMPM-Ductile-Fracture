@@ -1,451 +1,262 @@
 #include <GL/glew.h>
 #include <GL/freeglut.h>
-#include <sstream>
-#include"render/glmainHead.h"
-#include<fstream>
-#include"core/Simulator.h"
-#include "cuda_runtime.h"
+
+#include "app/Benchmark.h"
+#include "core/Simulator.h"
+#include "kernels/cuda_tools.h"
+#include "render/CudaGlParticleBuffers.h"
 #include "render/gl_texture.h"
-MPMSimulator simulatorMPM;
 
-Vector4DF	light[2];							// Light stuff
+#include <cmath>
+#include <cstdlib>
+#include <iostream>
+#include <sstream>
+#include <string>
 
-bool stop = true;
-float detaTime = 1000.f;
-float preTime = 0;
-float simuTime = 0;
+namespace {
+
+struct Matrix4 {
+    float values[16]{};
+};
+
+Matrix4 identityMatrix() {
+    Matrix4 result{};
+    result.values[0] = 1;
+    result.values[5] = 1;
+    result.values[10] = 1;
+    result.values[15] = 1;
+    return result;
+}
+
+Matrix4 multiply(const Matrix4& left, const Matrix4& right) {
+    Matrix4 result{};
+    for (int column = 0; column < 4; ++column)
+        for (int row = 0; row < 4; ++row)
+            for (int k = 0; k < 4; ++k)
+                result.values[column * 4 + row] +=
+                    left.values[k * 4 + row] * right.values[column * 4 + k];
+    return result;
+}
+
+Matrix4 translation(const float x, const float y, const float z) {
+    Matrix4 result = identityMatrix();
+    result.values[12] = x;
+    result.values[13] = y;
+    result.values[14] = z;
+    return result;
+}
+
+Matrix4 rotationX(const float degrees) {
+    constexpr float pi = 3.14159265358979323846f;
+    const float angle = degrees * pi / 180.0f;
+    const float cosine = std::cos(angle);
+    const float sine = std::sin(angle);
+    Matrix4 result = identityMatrix();
+    result.values[5] = cosine;
+    result.values[6] = sine;
+    result.values[9] = -sine;
+    result.values[10] = cosine;
+    return result;
+}
+
+Matrix4 rotationY(const float degrees) {
+    constexpr float pi = 3.14159265358979323846f;
+    const float angle = degrees * pi / 180.0f;
+    const float cosine = std::cos(angle);
+    const float sine = std::sin(angle);
+    Matrix4 result = identityMatrix();
+    result.values[0] = cosine;
+    result.values[2] = -sine;
+    result.values[8] = sine;
+    result.values[10] = cosine;
+    return result;
+}
+
+Matrix4 perspective(const float fovDegrees, const float aspect,
+    const float nearPlane, const float farPlane) {
+    constexpr float pi = 3.14159265358979323846f;
+    const float inverseTan = 1.0f / std::tan(fovDegrees * pi / 360.0f);
+    Matrix4 result{};
+    result.values[0] = inverseTan / aspect;
+    result.values[5] = inverseTan;
+    result.values[10] = (farPlane + nearPlane) / (nearPlane - farPlane);
+    result.values[11] = -1;
+    result.values[14] = (2 * farPlane * nearPlane) / (nearPlane - farPlane);
+    return result;
+}
+
+MPMSimulator simulator;
+CudaGlParticleBuffers particleBuffers;
+PNGTexture particleTexture;
+
+bool stopped = true;
+bool particleBuffersDirty = false;
+int windowWidth = 1080;
+int windowHeight = 1080;
+int previousMouseX = 0;
+int previousMouseY = 0;
+bool rotating = false;
+float rotationPitch = 0;
+float rotationYaw = 90;
+float translationX = 0;
+float translationY = 0;
+float translationZ = 1.2f;
 float cflTime = 0;
+float preprocessTime = 0;
+float simulationTime = 0;
 
-void init_cuda() {
-	cudaError_t cudaStatus = cudaSetDevice(0);
-	if (cudaStatus != cudaSuccess) {
-		fprintf(stderr, "cudaSetDevice failed!  Do you have a CUDA-capable GPU installed?");
-		exit(0);
-	}
+Matrix4 currentMvp() {
+    const Matrix4 projection = perspective(45.0f,
+        static_cast<float>(windowWidth) / static_cast<float>(windowHeight), 0.001f, 500.0f);
+    Matrix4 modelView = translation(0, 0, -3);
+    modelView = multiply(modelView, translation(translationX, translationY, translationZ));
+    modelView = multiply(modelView, rotationX(rotationPitch));
+    modelView = multiply(modelView, rotationY(rotationYaw));
+    modelView = multiply(modelView, translation(-0.5f, -0.5f, -0.5f));
+    return multiply(projection, modelView);
 }
 
+void updateWindowTitle() {
+    static int frames = 0;
+    static int previousTime = glutGet(GLUT_ELAPSED_TIME);
+    ++frames;
+    const int now = glutGet(GLUT_ELAPSED_TIME);
+    if (now - previousTime < 500)
+        return;
 
-void draw_box(float ox, float oy, float oz, float width, float height, float length)
-{
-	glLineWidth(2.5f);
-	glColor3f(0.8f, 0.8f, 0.8f);
-
-	glBegin(GL_LINES);
-
-	glVertex3f(ox, oy, oz);
-	glVertex3f(ox + width, oy, oz);
-
-	glVertex3f(ox, oy, oz);
-	glVertex3f(ox, oy + height, oz);
-
-	glVertex3f(ox, oy, oz);
-	glVertex3f(ox, oy, oz + length);
-
-	glVertex3f(ox + width, oy, oz);
-	glVertex3f(ox + width, oy + height, oz);
-
-	glVertex3f(ox + width, oy + height, oz);
-	glVertex3f(ox, oy + height, oz);
-
-	glVertex3f(ox, oy + height, oz + length);
-	glVertex3f(ox, oy, oz + length);
-
-	glVertex3f(ox, oy + height, oz + length);
-	glVertex3f(ox, oy + height, oz);
-
-	glVertex3f(ox + width, oy, oz);
-	glVertex3f(ox + width, oy, oz + length);
-
-	glVertex3f(ox, oy, oz + length);
-	glVertex3f(ox + width, oy, oz + length);
-
-	glVertex3f(ox + width, oy + height, oz);
-	glVertex3f(ox + width, oy + height, oz + length);
-
-	glVertex3f(ox + width, oy + height, oz + length);
-	glVertex3f(ox + width, oy, oz + length);
-
-	glVertex3f(ox, oy + height, oz + length);
-	glVertex3f(ox + width, oy + height, oz + length);
-
-	glEnd();
+    const float fps = 1000.0f * frames / static_cast<float>(now - previousTime);
+    std::ostringstream title;
+    title << "GPU MPM | " << fps << " FPS | CFL " << cflTime
+        << " ms | preprocess " << preprocessTime
+        << " ms | simulation " << simulationTime
+        << " ms | " << (sizeof(T) == sizeof(float) ? "float" : "double");
+    glutSetWindowTitle(title.str().c_str());
+    frames = 0;
+    previousTime = now;
 }
 
-// 设置场景
-void init_mpm_system()
-{
-	simulatorMPM.build(typem);
-}
-GLuint position_vbo_;
-GLuint color_vbo_;
-PNGTexture particle_texture_;
-void init()
-{
-	init_cuda();
-	glewInit();
+void display() {
+    if (!stopped) {
+        simulator.simulateStick(&cflTime, &preprocessTime, &simulationTime);
+        particleBuffersDirty = true;
+    }
+    if (particleBuffersDirty) {
+        particleBuffers.update(*simulator.getModelParticlePtr(0));
+        particleBuffersDirty = false;
+    }
 
-	glViewport(0, 0, window_width, window_height);
-	glMatrixMode(GL_PROJECTION);
-	glLoadIdentity();
+    glViewport(0, 0, windowWidth, windowHeight);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glEnable(GL_DEPTH_TEST);
+    glDepthMask(GL_TRUE);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glEnable(GL_PROGRAM_POINT_SIZE);
+    const Matrix4 mvp = currentMvp();
+    particleBuffers.draw(particleTexture.get_texture(), mvp.values);
+    glDisable(GL_PROGRAM_POINT_SIZE);
+    glDisable(GL_BLEND);
 
-	gluPerspective(45.0, (float)window_width / window_height, 10.0f, 500.0);
-
-	glMatrixMode(GL_MODELVIEW);
-	glLoadIdentity();
-	glTranslatef(0.0f, 0.0f, -3.0f);
-
-	light[0].x = 0.5;		light[0].y = 1.5;	light[0].z = 0.5; light[0].w = 1;
-
-	real_world_origin.x = 0; real_world_origin.y = 0; real_world_origin.z = 0;
-	real_world_side.x = 1; real_world_side.y = 1; real_world_side.z = 1;
-	
-	auto assets_path = std::string{ gmpm_ASSETS_DIR };
-	assets_path = assets_path + "sample/ball32.png";
-	particle_texture_.loadPNG(assets_path.c_str());
-	glGenBuffers(1, &position_vbo_);
-	glGenBuffers(1, &color_vbo_);
+    updateWindowTitle();
+    glutSwapBuffers();
 }
 
-typedef unsigned int uint;
-void drawParticles(int step) {
-	glEnable(GL_BLEND);
-	glEnable(GL_ALPHA_TEST);
-	glAlphaFunc(GL_GREATER, 0.5);
-	glDepthMask(GL_TRUE);
-	glEnable(GL_DEPTH_TEST);
-	glEnable(GL_COLOR_MATERIAL);
-	glColorMaterial(GL_FRONT_AND_BACK, GL_AMBIENT_AND_DIFFUSE);
-	glEnable(GL_LIGHTING);
-	glEnable(GL_LIGHT0);
-
-	glEnable(GL_POINT_SPRITE_ARB);
-	float quadratic[] = { 1.0f, 0.01f, 0.001f };
-	glEnable(GL_POINT_DISTANCE_ATTENUATION);
-	glPointParameterfvARB(GL_POINT_DISTANCE_ATTENUATION, quadratic);
-	glPointSize(6);
-	glPointParameterfARB(GL_POINT_SIZE_MAX, 32);
-	glPointParameterfARB(GL_POINT_SIZE_MIN, 1.0f);
-
-	glEnable(GL_TEXTURE_2D);
-	glBindTexture(GL_TEXTURE_2D, particle_texture_.get_texture());
-	glTexEnvi(GL_POINT_SPRITE, GL_COORD_REPLACE, GL_TRUE);
-	glTexEnvf(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
-	glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-
-	int nump_ = simulatorMPM.numParticle;
-
-	glBindBuffer(GL_ARRAY_BUFFER, position_vbo_);
-	glBufferData(GL_ARRAY_BUFFER, nump_ * sizeof(vector3T), &(simulatorMPM.h_pos[0]), GL_DYNAMIC_DRAW);
-	if (sizeof(T) == 4) {
-		glVertexPointer(3, GL_FLOAT, 0, 0x0);
-	}
-	else if (sizeof(T) == 8) {
-		glVertexPointer(3, GL_DOUBLE, 0, 0x0);
-	}
-	
-	glBindBuffer(GL_ARRAY_BUFFER, color_vbo_);
-	glBufferData(GL_ARRAY_BUFFER, nump_ * sizeof(uint), simulatorMPM.getModelParticlePtr(0)->h_color, GL_DYNAMIC_DRAW);
-	glColorPointer(4, GL_UNSIGNED_BYTE, 0, 0x0);
-	glEnableClientState(GL_VERTEX_ARRAY);
-	glEnableClientState(GL_COLOR_ARRAY);
-
-	// Render - Point Sprites
-	glNormal3f(0, 1, 0.001);
-	glColor4f(1, 1, 1, 1);
-	glDrawArrays(GL_POINTS, 0, nump_);
-	// Restore state
-	glDisableClientState(GL_VERTEX_ARRAY);
-	glDisableClientState(GL_COLOR_ARRAY);
-	glDisable(GL_POINT_SPRITE_ARB);
-	glDisable(GL_ALPHA_TEST);
-	glDisable(GL_TEXTURE_2D);
-	glDepthMask(GL_TRUE);
-}
-void setOrthographicProjection(GLdouble w, GLdouble h)
-{
-	glMatrixMode(GL_PROJECTION);
-	glPushMatrix();
-	glLoadIdentity();
-	gluOrtho2D(0, w, h, 0);
-	glMatrixMode(GL_MODELVIEW);
-}
-void restorePerspectiveProjection()
-{
-	glMatrixMode(GL_PROJECTION);
-	glPopMatrix();
-	glMatrixMode(GL_MODELVIEW);
-}
-void renderBitmapString(float x, float y, float z, void* font, const std::stringstream& ss)
-{
-	std::string str = ss.str();
-	const char* c;
-	glRasterPos3f(x, y, z);
-	for (c = str.c_str(); *c != '\0'; c++) {
-		glutBitmapCharacter(font, *c);
-	}
-}
-void drawInfo(GLdouble w, GLdouble h)
-{
-	float x = 20, y = 20, delta_y = 20;
-	std::stringstream ss;
-	static unsigned int frame = 0;
-	static float time = 0.0f, acc_time = 0.0f;
-
-	setOrthographicProjection(w, h);
-
-	glPushMatrix();
-	glLoadIdentity();
-	glColor3f(1.0f, 1.0f, 1.0f);
-	glDisable(GL_LIGHTING);
-
-	ss << "FPS: " << (detaTime > 0.f ? 1000.f / detaTime : 0.f) << std::endl;
-	renderBitmapString(x, y, 0, GLUT_BITMAP_HELVETICA_12, ss);
-	ss.str(""); y += delta_y;
-
-	ss << "cflTime: " << cflTime << std::endl;
-	renderBitmapString(x, y, 0, GLUT_BITMAP_HELVETICA_12, ss);
-	ss.str(""); y += delta_y;
-
-	ss << "PreprocessTime: " << preTime << std::endl;
-	renderBitmapString(x, y, 0, GLUT_BITMAP_HELVETICA_12, ss);
-	ss.str(""); y += delta_y;
-
-	ss << "SimulationTime: " << simuTime;
-	renderBitmapString(x, y, 0, GLUT_BITMAP_HELVETICA_12, ss);
-	ss.str(""); y += delta_y;
-
-
-	glPopMatrix();
-
-	restorePerspectiveProjection();
+void idle() {
+    glutPostRedisplay();
 }
 
-int step = 0;
-void draw_scene()
-{
-	glPushMatrix();
-	glTranslatef(xTrans, yTrans, zTrans);
-	glRotatef(xRot, 1.0f, 0.0f, 0.0f);
-	glRotatef(yRot, 0.0f, 1.0f, 0.0f);
-	glTranslatef(-0.5, -0.5, -0.5);
-	// draw framework
-	glDisable(GL_LIGHTING);
-	draw_box(real_world_origin.x, real_world_origin.y, real_world_origin.z, real_world_side.x, real_world_side.y, real_world_side.z);
-
-	//draw light
-	draw_box(light[0].x, light[0].y, light[0].z, 0.005f, 0.005f, 0.005f);
-	glEnable(GL_LIGHTING);
-	glEnable(GL_LIGHT0);
-	glDisable(GL_COLOR_MATERIAL);
-
-	Vector4DF amb, diff, spec;
-	float shininess = 5.0;
-
-	float pos[4];
-	pos[0] = light[0].x;
-	pos[1] = light[0].y;
-	pos[2] = light[0].z;
-	pos[3] = 1;
-	amb.Set(0, 0, 0, 1); diff.Set(1, 1, 1, 1); spec.Set(1, 1, 1, 1);
-	glLightfv(GL_LIGHT0, GL_POSITION, (float*)&pos[0]);
-	glLightfv(GL_LIGHT0, GL_AMBIENT, (float*)&amb.x);
-	glLightfv(GL_LIGHT0, GL_DIFFUSE, (float*)&diff.x);
-	glLightfv(GL_LIGHT0, GL_SPECULAR, (float*)&spec.x);
-
-	amb.Set(0, 0, 0, 1); diff.Set(.3, .3, .3, 1); spec.Set(.1, .1, .1, 1);
-	glMaterialfv(GL_FRONT_AND_BACK, GL_AMBIENT, (float*)&amb.x);
-	glMaterialfv(GL_FRONT_AND_BACK, GL_DIFFUSE, (float*)&diff.x);
-	glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR, (float*)&spec.x);
-	glMaterialfv(GL_FRONT_AND_BACK, GL_SHININESS, (float*)&shininess);
-
-
-	drawParticles(step++);
-	drawInfo(window_width, window_height);
-
-	glPopMatrix();
+void reshape(const int width, const int height) {
+    windowWidth = width;
+    windowHeight = height > 0 ? height : 1;
 }
 
-void display_func()
-{
-
-	if (!stop) {
-		simulatorMPM.simulateStick(&cflTime, &preTime, &simuTime);
-		detaTime = preTime + simuTime + cflTime;
-	}
-	glEnable(GL_DEPTH_TEST);
-
-	glClearColor(0.0f, 0.0f, 0.0f, 1.0f);   // 设置背景颜色
-	glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-	glDisable(GL_CULL_FACE);
-	glShadeModel(GL_SMOOTH);
-	glMatrixMode(GL_MODELVIEW);
-
-	draw_scene();
-
-	glutSwapBuffers();
+void keyboard(const unsigned char key, int, int) {
+    switch (key) {
+    case ' ':
+        stopped = !stopped;
+        break;
+    case 'w': translationZ += 0.01f; break;
+    case 's': translationZ -= 0.01f; break;
+    case 'a': translationX += 0.01f; break;
+    case 'd': translationX -= 0.01f; break;
+    case 'q': translationY -= 0.01f; break;
+    case 'e': translationY += 0.01f; break;
+    case 27: glutLeaveMainLoop(); break;
+    default: break;
+    }
 }
 
-void idle_func()
-{
-	glutPostRedisplay();
+void mouse(const int button, const int state, const int x, const int y) {
+    if (button == GLUT_LEFT_BUTTON)
+        rotating = state == GLUT_DOWN;
+    previousMouseX = x;
+    previousMouseY = y;
 }
 
-void reshape_func(GLint width, GLint height)
-{
-	window_width = width;
-	window_height = height;
-
-	glViewport(0, 0, width, height);
-	glMatrixMode(GL_PROJECTION);
-	glLoadIdentity();
-
-	gluPerspective(45.0, (float)width / height, 0.001, 500.0);
-
-	glMatrixMode(GL_MODELVIEW);
-	glLoadIdentity();
-	glTranslatef(0.0f, 0.0f, -3.0f);
+void motion(const int x, const int y) {
+    if (rotating) {
+        rotationPitch += static_cast<float>(y - previousMouseY) / 5.0f;
+        rotationYaw += static_cast<float>(x - previousMouseX) / 5.0f;
+    }
+    previousMouseX = x;
+    previousMouseY = y;
 }
 
-void keyboard_func(unsigned char key, int x, int y)
-{
-	if (key == 't')
-	{
-		printf("--------\n");
-	}
-
-	if (key == ' ')
-	{
-		stop = !stop;
-	}
-
-	if (key == 'w')
-	{
-		zTrans += .01f;
-	}
-
-	if (key == 's')
-	{
-		zTrans -= .01f;
-	}
-
-	if (key == 'a')
-	{
-		xTrans += .01f;
-	}
-
-	if (key == 'd')
-	{
-		xTrans -= .01f;
-	}
-
-	if (key == 'q')
-	{
-		yTrans -= .01f;
-	}
-
-	if (key == 'e')
-	{
-		yTrans += .01f;
-	}
-
-	if (key == '1')
-	{
-	}
-
-	glutPostRedisplay();
+void closeWindow() {
+    particleBuffers.shutdown();
 }
 
-void special_keyboard_func(int key, int x, int y)
-{
-	switch (key)
-	{
-	case GLUT_KEY_UP:
-		light[0].z -= 0.1f;
-		break;
-	case GLUT_KEY_DOWN:
-		light[0].z += 0.1f;
-		break;
-	case GLUT_KEY_LEFT:
-		light[0].x -= 0.1f;
-		break;
-	case GLUT_KEY_RIGHT:
-		light[0].x += 0.1f;
-		break;
-	case GLUT_KEY_PAGE_UP:
-		light[0].y += 0.1f;
-		break;
-	case GLUT_KEY_PAGE_DOWN:
-		light[0].y -= 0.1f;
-		break;
-	default:
-		break;
-	}
+void initializeGraphics() {
+    CUDA_SAFE_CALL(cudaSetDevice(0));
+    glewExperimental = GL_TRUE;
+    const GLenum glewStatus = glewInit();
+    if (glewStatus != GLEW_OK) {
+        std::cerr << "GLEW initialization failed: " << glewGetErrorString(glewStatus) << std::endl;
+        std::exit(1);
+    }
 
-	printf("light pos: %f, %f, %f\n", light[0].x, light[0].y, light[0].z);
+    const std::string texturePath = std::string(gmpm_ASSETS_DIR) + "sample/ball32.png";
+    if (!particleTexture.loadPNG(texturePath.c_str()))
+        std::exit(1);
 
-	glutPostRedisplay();
+    simulator.build(typem);
+    particleBuffers.initialize(simulator.numParticle);
+    particleBuffers.update(*simulator.getModelParticlePtr(0));
 }
 
-void mouse_func(int button, int state, int x, int y)
-{
-	if (state == GLUT_DOWN)
-	{
-		buttonState = 1;
-	}
-	else if (state == GLUT_UP)
-	{
-		buttonState = 0;
-	}
+} // namespace
 
-	ox = x; oy = y;
+int main(int argc, char** argv) {
+    if (argc == 3 && (std::string(argv[1]) == "--benchmark" ||
+        std::string(argv[1]) == "--diagnose")) {
+        const int steps = std::atoi(argv[2]);
+        if (steps <= 0) {
+            std::cerr << "benchmark steps must be a positive integer" << std::endl;
+            return 1;
+        }
+        return runBenchmark(simulator, steps, std::string(argv[1]) == "--diagnose");
+    }
 
-	glutPostRedisplay();
-}
+    glutInit(&argc, argv);
+    glutInitContextVersion(3, 3);
+    glutInitContextProfile(GLUT_CORE_PROFILE);
+    glutInitDisplayMode(GLUT_DEPTH | GLUT_DOUBLE | GLUT_RGBA);
+    glutInitWindowPosition(0, 0);
+    glutInitWindowSize(windowWidth, windowHeight);
+    glutCreateWindow("GPU MPM");
+    glutSetOption(GLUT_ACTION_ON_WINDOW_CLOSE, GLUT_ACTION_GLUTMAINLOOP_RETURNS);
 
-void motion_func(int x, int y)
-{
-	float dx, dy;
-	dx = (float)(x - ox);
-	dy = (float)(y - oy);
+    initializeGraphics();
+    glutDisplayFunc(display);
+    glutReshapeFunc(reshape);
+    glutKeyboardFunc(keyboard);
+    glutMouseFunc(mouse);
+    glutMotionFunc(motion);
+    glutIdleFunc(idle);
+    glutCloseFunc(closeWindow);
+    glutMainLoop();
 
-	if (buttonState == 1)
-	{
-		xRot += dy / 5.0f;
-		yRot += dx / 5.0f;
-	}
-
-	ox = x; oy = y;
-
-	glutPostRedisplay();
-}
-
-int main(int argc, char** argv)
-{
-	glutInit(&argc, argv);
-	glutInitDisplayMode(GLUT_DEPTH | GLUT_DOUBLE | GLUT_RGBA);
-	glutInitWindowPosition(0, 0);
-	glutInitWindowSize(window_width, window_height);
-	glutCreateWindow("GPUMPM_dragon");
-
-	init();
-	init_mpm_system();
-	
-	glEnable(GL_VERTEX_PROGRAM_POINT_SIZE_NV);
-	glEnable(GL_POINT_SPRITE_ARB);
-	glTexEnvi(GL_POINT_SPRITE_ARB, GL_COORD_REPLACE_ARB, GL_TRUE);
-	glDepthMask(GL_TRUE);
-	glEnable(GL_DEPTH_TEST);
-
-	glutDisplayFunc(display_func);
-	glutReshapeFunc(reshape_func);
-	glutKeyboardFunc(keyboard_func);
-	glutSpecialFunc(special_keyboard_func);
-	glutMouseFunc(mouse_func);
-	glutMotionFunc(motion_func);
-	glutIdleFunc(idle_func);
-
-
-	glutMainLoop();
-
-	return 0;
+    particleBuffers.shutdown();
+    return 0;
 }

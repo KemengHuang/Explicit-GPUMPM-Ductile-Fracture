@@ -1,6 +1,8 @@
 # Build artifacts
 build/
+build-*/
 winbuild/
+winbuild-*/
 out/
 CMakeFiles/
 CMakeCache.txt

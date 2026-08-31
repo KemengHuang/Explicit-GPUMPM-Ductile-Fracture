@@ -13,7 +13,7 @@ void DomainTransformer::Transformer_Malloc_MEM(){
 	CUDA_SAFE_CALL(cudaMalloc((void**)&d_page2particle, sizeof(int) * trans_array_size));
 	CUDA_SAFE_CALL(cudaMalloc((void**)&d_virtualPageOffset, sizeof(int) * trans_array_size));
 
-	cudaMemset(d_virtualPageOffset, 0, sizeof(int));
+	CUDA_SAFE_CALL(cudaMemset(d_virtualPageOffset, 0, sizeof(int)));
 	CUDA_SAFE_CALL(cudaMalloc((void**)&d_targetPage, sizeof(int) * trans_array_size));
 	CUDA_SAFE_CALL(cudaMalloc((void**)&d_totalPage, sizeof(int)));
 
@@ -69,14 +69,10 @@ DomainTransformer::~DomainTransformer() {
 
 
 void DomainTransformer::rebuild() {
-	// clean before computing
-	CUDA_SAFE_CALL(cudaMemset((void*)d_pageOffset, 0, sizeof(unsigned long long) * (int)(_gridVolume * MEMORY_SCALE / 4 / 4 / 4)));
-	for (auto& adjpage : hd_adjPage)
-		CUDA_SAFE_CALL(cudaMemset((void*)adjpage, 0, sizeof(int) * (int)(_gridVolume * MEMORY_SCALE / 4 / 4 / 4)));
-
+	// The hash/topology kernels densely overwrite every page offset in
+	// [0, _numTotalPage) and every adjacency entry in [0, _numPage).
 	establishParticleGridMapping();
 	establishHashmap();
-	CUDA_SAFE_CALL(cudaMemcpy(&_numTotalPage, d_totalPage, sizeof(int), cudaMemcpyDeviceToHost));
 	buildTargetPage();
 }
 

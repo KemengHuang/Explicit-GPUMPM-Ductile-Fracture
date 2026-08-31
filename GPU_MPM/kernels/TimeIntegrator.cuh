@@ -10,10 +10,11 @@
 class MPMTimeIntegrator {
 public:
 	MPMTimeIntegrator() {};
-	MPMTimeIntegrator(int numParticle, T* dMemTrunk);
-	~MPMTimeIntegrator();
+	explicit MPMTimeIntegrator(int numParticle);
+	virtual ~MPMTimeIntegrator();
 
 	virtual void integrate(float* time1, float* time2, const T dt, Model& model, std::unique_ptr<SPGrid>& grid, std::unique_ptr<DomainTransformer>& trans) = 0;
+	int getLastCgIterations() const { return _lastCgIterations; }
 
 
 	void initMatrix(unsigned int num_particle, T* matrix);
@@ -29,15 +30,15 @@ public:
 
 protected:
 	int _numParticle;
+	int _lastCgIterations = 0;
 	T* d_contribution;
-	T* d_memTrunk;
 };
 
 class ExplicitTimeIntegrator : public MPMTimeIntegrator {
 	friend class MPMSimulator;
 public:
-	ExplicitTimeIntegrator(int numParticle, T* dMemTrunk);
-	~ExplicitTimeIntegrator() {};
+	explicit ExplicitTimeIntegrator(int numParticle);
+	~ExplicitTimeIntegrator() override;
 	virtual void integrate(float* time1, float* time2,
 		const T dt,
 		Model& model,
@@ -46,5 +47,11 @@ public:
 
 	void computeForceCoefficient(Model& model);
 	void computeParticlePhase_vol(Model& model);
+
+private:
+	cudaEvent_t _timingStart;
+	cudaEvent_t _preprocessEnd;
+	cudaEvent_t _simulationEnd;
+	cudaEvent_t _reorderEnd;
 };
 

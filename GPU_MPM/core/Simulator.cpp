@@ -4,7 +4,13 @@
 #include "kernels/cuda_tools.h"
 #include "kernels/CudaKernelTools.cuh"
 
-MPMSimulator::~MPMSimulator() { FreeDeviceMEM(); }
+MPMSimulator::~MPMSimulator() {
+    if (_timingEventsCreated) {
+        CUDA_SAFE_CALL(cudaEventDestroy(_cflStart));
+        CUDA_SAFE_CALL(cudaEventDestroy(_cflEnd));
+    }
+    FreeDeviceMEM();
+}
 
 void MPMSimulator::MallocDeviceMEM() {
 	int ts = tableSize << 6;
@@ -51,7 +57,7 @@ void MPMSimulator::buildTransformer(const int gridVolume) {
 }
 
 void MPMSimulator::buildIntegrator(const T dtDefault) {
-    h_pTimeIntegrator = std::make_unique<ExplicitTimeIntegrator>(numParticle, d_memTrunk);
+    h_pTimeIntegrator = std::make_unique<ExplicitTimeIntegrator>(numParticle);
     _dtDefault = dtDefault;
     h_pTimeIntegrator->initMatrix(numParticle, getModelParticlePtr()->d_F);
     // APIC requires the affine matrix B to start at zero.
@@ -60,6 +66,8 @@ void MPMSimulator::buildIntegrator(const T dtDefault) {
 
 
 bool MPMSimulator::build(unsigned int buildtype) {
+    std::cout << "Scalar precision: " << (sizeof(T) == sizeof(float) ? "float" : "double")
+        << " (" << sizeof(T) * 8 << " bit)" << std::endl;
     SPGridMask spgdm;
     spgdm.Cal_Masks();
     spgdm.getMasks(h_masks);
@@ -115,6 +123,7 @@ bool MPMSimulator::build(unsigned int buildtype) {
                 numPartvector3T++;
             }
         }
+        firstGroupParticleCount = numPartvector3T;
 
         std::cout << "The Number of vector3Ts for the first part:  " << numPartvector3T << std::endl;
         std::cout << "center z:  " << center[2] * dx << std::endl;
@@ -143,6 +152,9 @@ bool MPMSimulator::build(unsigned int buildtype) {
     for (auto& mass : h_mass) mass = pMass;
 
     MallocDeviceMEM();
+    CUDA_SAFE_CALL(cudaEventCreate(&_cflStart));
+    CUDA_SAFE_CALL(cudaEventCreate(&_cflEnd));
+    _timingEventsCreated = true;
 
     buildModel(materialType, youngsModulus, poissonRatio, density, volume);
     buildGrid(N, N, N, dx);
@@ -165,26 +177,18 @@ T MPMSimulator::computeDt(const T cur, const T next) {
 
 void MPMSimulator::simulateStick(float* cflTime, float* preTime, float* simuTime)
 {
-	cudaEvent_t start, end;
-	cudaEventCreate(&start);
-	cudaEventCreate(&end);
-
 	T timeToF = _currentFrame / _frameRate;
 
-	cudaEventRecord(start);
+	CUDA_SAFE_CALL(cudaEventRecord(_cflStart));
 	T dt = computeDt(_currentTime, timeToF);
 
-	cudaEventRecord(end);
-	CUDA_SAFE_CALL(cudaDeviceSynchronize());
-	cudaEventElapsedTime(cflTime, start, end);
-
-	(cudaEventDestroy(start));
-	(cudaEventDestroy(end));
+	CUDA_SAFE_CALL(cudaEventRecord(_cflEnd));
+	CUDA_SAFE_CALL(cudaEventSynchronize(_cflEnd));
+	CUDA_SAFE_CALL(cudaEventElapsedTime(cflTime, _cflStart, _cflEnd));
 
 	if (dt > 0.f) {
 		getTimeIntegratorPtr()->integrate(simuTime, preTime, dt, getModel(0), getGridPtr(), getTransformerPtr());
 	}
 
 	_currentFrame++;
-	getModelParticlePtr()->Attribs_Back_Host(h_pos);
 }

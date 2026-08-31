@@ -1,5 +1,9 @@
 #pragma once
 
+#ifndef GMPM_HEADLESS
+#define GMPM_HEADLESS 0
+#endif
+
 // =============================================================================
 // Global compile-time configuration for the explicit GPU MPM simulator.
 // All simulation-wide constants live here; kernels read them via this header.
@@ -85,3 +89,6 @@ struct CH_STRUCT {
     T ch13;
     T ch14;
 };
+
+static_assert(sizeof(CH_STRUCT) * 64 == MEMOFFSET,
+    "MEMOFFSET must match 64 cells * 15 channels * sizeof(T)");

@@ -7,7 +7,7 @@ public:
     void SPGrid_MEM_Free();
     void initialize(unsigned long long* dMasks, unsigned long long* hMasks, int weight, int height, int depth, T dc);
     ~SPGrid();
-    void clear();
+    void clear(int numPages);
     
 
 public:

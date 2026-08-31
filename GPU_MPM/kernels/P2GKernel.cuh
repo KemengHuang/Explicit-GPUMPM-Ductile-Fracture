@@ -11,16 +11,7 @@
         vector3T* d_sorted_positions, T* d_sorted_C, T* d_sorted_masses, vector3T* d_sorted_velocities, T* d_B, T** d_channels,
         int** d_adjPage);
 
-    __global__ void volP2G_APIC(
-        const int numParticle, const int* d_targetPages, const int* d_virtualPageOffsets,
-        const int3* smallest_nodes, 
-        int* d_block_offsets, int* d_cellids, int* d_indices, int* d_indexTrans,
-        vector3T* d_sorted_positions, T* d_sorted_vol,  T** d_channels,
-        int** d_adjPage, 
-        T dt,
-        T parabolic_M);
-
-    __global__ void preConditionP2G_APIC(
+    __global__ void phaseFieldP2G_APIC(
         const int numParticle, const int* d_targetPages, const int* d_virtualPageOffsets,
         const int3* smallest_nodes,
         int* d_block_offsets, int* d_cellids, int* d_indices, int* d_indexTrans,
@@ -29,7 +20,7 @@
         T dt,
         T parabolic_M);
 
-    __global__ void AxP2G_APIC(
+    __global__ void applyPhaseFieldOperator(
         const int numParticle,
         const int* d_targetPages,
         const int* d_virtualPageOffsets,
@@ -39,7 +30,7 @@
         int* d_indices,
         int* d_indexTrans,
         vector3T* d_sorted_positions,
-        vector3T* d_sorted_col,
+        T L0,
         T* d_sorted_vol,
         T* d_ax,
         T* d_FP,
@@ -47,4 +38,3 @@
         int** d_adjPage,
         T dt,
         T parabolic_M);
-

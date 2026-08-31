@@ -119,7 +119,7 @@ __device__ void Inverse(T* matIn, T* mat) {
 }
 
 
-__global__ void applyVonMises(T* p_g, T* p_alpha, const T lambda, const T mu, T dx, T* FP, const int numParticle, T* d_F, T* d_maxPsi, const T* d_phase, const T kappa, const T volume, T* d_contribution) {
+__global__ __launch_bounds__(256, 2) void applyVonMises(T* p_g, T* p_alpha, const T lambda, const T mu, T dx, T* FP, T* particle_vol, const int numParticle, T* d_F, T* d_maxPsi, const T* d_phase, const T kappa, const T volume, T* d_contribution) {
     int parid = blockDim.x * blockIdx.x + threadIdx.x;
     if (parid >= numParticle) return;
 
@@ -270,6 +270,10 @@ __global__ void applyVonMises(T* p_g, T* p_alpha, const T lambda, const T mu, T 
     d_F[parid + 3 * numParticle] = F[3]; d_F[parid + 4 * numParticle] = F[4]; d_F[parid + 5 * numParticle] = F[5];
     d_F[parid + 6 * numParticle] = F[6]; d_F[parid + 7 * numParticle] = F[7]; d_F[parid + 8 * numParticle] = F[8];
 
+    const T determinant = F[0] * F[4] * F[8] + F[3] * F[7] * F[2] + F[6] * F[1] * F[5]
+        - F[2] * F[4] * F[6] - F[1] * F[3] * F[8] - F[0] * F[5] * F[7];
+    particle_vol[parid] = volume * determinant;
+
     T be_bar[3];
     T J = S[0] * S[1] * S[2];
     T J_bar = pow(J, -parameter1);
@@ -290,11 +294,9 @@ __global__ void applyVonMises(T* p_g, T* p_alpha, const T lambda, const T mu, T 
     T Psi_dev = (mu * 0.5) * (be_bar[0] + be_bar[1] + be_bar[2] - 3.f);
 
     T Psi_pos = 0.f;
-    T Psi_neg = 0.f;
 
     if (J < 1.f) {
         Psi_pos = Psi_dev;
-        Psi_neg = Psi_vol;
     }
     else
     {
@@ -380,7 +382,6 @@ __global__ void computeContributionNeoHookean(T dx, T* FP, const int numParticle
     T Psi_dev = mu / 2.f * (be_bar[0] + be_bar[1] + be_bar[2] - 3.f);
 
     T Psi_pos = 0.f;
-    T Psi_neg = 0.f;
 
     if (J < 1.f) {
         Psi_pos = Psi_dev;
@@ -590,26 +591,93 @@ __global__ void update_grid_phase(T** d_channel, T* x) {
     }
 }
 
-__global__ void cal_grid_l_vad_kernel(T** d_channel, T rate, T* in, T* out) {
+__global__ void update_solution_residual_kernel(T** d_channel, T rate,
+    const T* direction, const T* product, T* solution, T* residual) {
 	int idx = blockIdx.x;
-
-	int cellid = (threadIdx.x);
-	T tr = *((T*)((unsigned long long)d_channel[9] + idx * MEMOFFSET) + cellid);
-	if (tr > 0.f)
-		out[idx * 64 + cellid] += in[idx * 64 + cellid] * rate;
-
-}
-
-__global__ void cal_grid_l_sub2Zero_kernel(T** d_channel, T rate, T* in, T* out) {
-	int idx = blockIdx.x;
-
 	int cellid = (threadIdx.x);
 	T tr = *((T*)((unsigned long long)d_channel[9] + idx * MEMOFFSET) + cellid);
 	if (tr > 0.f) {
-		T a = out[idx * 64 + cellid] - in[idx * 64 + cellid] * rate;
-		out[idx * 64 + cellid] = a;// > 0.f ? a : 0.f;
+		const int gridIndex = idx * 64 + cellid;
+		solution[gridIndex] += direction[gridIndex] * rate;
+		residual[gridIndex] -= product[gridIndex] * rate;
+	}
+}
+
+__global__ void normDotPair(const T* A, const T* B, T* output, int numbers) {
+	const int idof = blockIdx.x * blockDim.x;
+	const int idx = idof + threadIdx.x;
+	extern __shared__ T partial[];
+	const int warpCount = blockDim.x >> 5;
+	T normValue = 0;
+	T dotValue = 0;
+	if (idx < numbers) {
+		normValue = A[idx] * A[idx];
+		dotValue = A[idx] * B[idx];
 	}
 
+	for (int offset = 1; offset < 32; offset <<= 1) {
+		normValue += __shfl_down_sync(0xffffffff, normValue, offset);
+		dotValue += __shfl_down_sync(0xffffffff, dotValue, offset);
+	}
+
+	const int lane = threadIdx.x & 0x1f;
+	const int warp = threadIdx.x >> 5;
+	if (lane == 0) {
+		partial[warp] = normValue;
+		partial[warpCount + warp] = dotValue;
+	}
+	__syncthreads();
+
+	if (threadIdx.x < 32) {
+		normValue = threadIdx.x < warpCount ? partial[threadIdx.x] : (T)0;
+		dotValue = threadIdx.x < warpCount ? partial[warpCount + threadIdx.x] : (T)0;
+		for (int offset = 1; offset < 32; offset <<= 1) {
+			normValue += __shfl_down_sync(0xffffffff, normValue, offset);
+			dotValue += __shfl_down_sync(0xffffffff, dotValue, offset);
+		}
+		if (threadIdx.x == 0) {
+			output[2 * blockIdx.x] = normValue;
+			output[2 * blockIdx.x + 1] = dotValue;
+		}
+	}
+}
+
+__global__ void sumPairs(const T* input, T* output, int pairCount) {
+	const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+	extern __shared__ T partial[];
+	const int warpCount = blockDim.x >> 5;
+	T first = 0;
+	T second = 0;
+	if (idx < pairCount) {
+		first = input[2 * idx];
+		second = input[2 * idx + 1];
+	}
+
+	for (int offset = 1; offset < 32; offset <<= 1) {
+		first += __shfl_down_sync(0xffffffff, first, offset);
+		second += __shfl_down_sync(0xffffffff, second, offset);
+	}
+
+	const int lane = threadIdx.x & 0x1f;
+	const int warp = threadIdx.x >> 5;
+	if (lane == 0) {
+		partial[warp] = first;
+		partial[warpCount + warp] = second;
+	}
+	__syncthreads();
+
+	if (threadIdx.x < 32) {
+		first = threadIdx.x < warpCount ? partial[threadIdx.x] : (T)0;
+		second = threadIdx.x < warpCount ? partial[warpCount + threadIdx.x] : (T)0;
+		for (int offset = 1; offset < 32; offset <<= 1) {
+			first += __shfl_down_sync(0xffffffff, first, offset);
+			second += __shfl_down_sync(0xffffffff, second, offset);
+		}
+		if (threadIdx.x == 0) {
+			output[2 * blockIdx.x] = first;
+			output[2 * blockIdx.x + 1] = second;
+		}
+	}
 }
 
 __global__
@@ -627,7 +695,6 @@ __global__ void precondition_subd(T** d_channels, T* grid_r, T* grid_mr) {
     if (tag > 0.f)
     {
         T mr = *((T*)((unsigned long long)d_channels[11] + idx * MEMOFFSET) + cellid);
-        *((T*)((unsigned long long)d_channels[11] + idx * MEMOFFSET) + cellid) = 0.f;
 
 		if (abs(mr) < (T)1e-30) {
 			return;
@@ -651,7 +718,7 @@ void getNorm_b(T* mem1, T* mem2, T* NormSize, int numbers) {
         blocks = (numbers + threads - 1) / (threads);
 
     }
-    cudaMemcpy(NormSize, mem2, sizeof(T), cudaMemcpyDeviceToHost);
+    CUDA_SAFE_CALL(cudaMemcpy(NormSize, mem2, sizeof(T), cudaMemcpyDeviceToHost));
     *NormSize = sqrt(*NormSize);
 }
 
@@ -670,13 +737,37 @@ void getDotProduct(T* A, T* B, T* C, T* result, int numbers) {
         blocks = (numbers + threads - 1) / (threads);
 
     }
-    cudaMemcpy(result, C, sizeof(T), cudaMemcpyDeviceToHost);
+    CUDA_SAFE_CALL(cudaMemcpy(result, C, sizeof(T), cudaMemcpyDeviceToHost));
+}
+
+void getNormAndDotProduct(const T* A, const T* B, T* scratchA, T* scratchB,
+    T* norm, T* dot, int numbers) {
+	constexpr int threads = 128;
+	const int sharedSize = 2 * (threads >> 5) * sizeof(T);
+	int blocks = (numbers + threads - 1) / threads;
+	normDotPair << <blocks, threads, sharedSize >> > (A, B, scratchA, numbers);
+	int pairCount = blocks;
+	T* input = scratchA;
+	T* output = scratchB;
+	while (pairCount > 1) {
+		blocks = (pairCount + threads - 1) / threads;
+		sumPairs << <blocks, threads, sharedSize >> > (input, output, pairCount);
+		pairCount = blocks;
+		T* swap = input;
+		input = output;
+		output = swap;
+	}
+
+	T result[2];
+	CUDA_SAFE_CALL(cudaMemcpy(result, input, sizeof(result), cudaMemcpyDeviceToHost));
+	*norm = sqrt(result[0]);
+	*dot = result[1];
 }
 
 
 
 
-void transferVolP2G(
+void assemblePhaseFieldSystem(
     const T dt,
     Model& model,
     std::unique_ptr<SPGrid>& grid,
@@ -691,37 +782,20 @@ void transferVolP2G(
     auto material = (ElasticMaterial*)materialPtr.get();
 
 
-    volP2G_APIC << <blockNum, threadNum >> > (particlePtr->_numParticle, (const int*)trans->d_targetPage, (const int*)trans->d_virtualPageOffset,
+    phaseFieldP2G_APIC << <blockNum, threadNum >> > (particlePtr->_numParticle, (const int*)trans->d_targetPage, (const int*)trans->d_virtualPageOffset,
         particlePtr->d_smallestNodeIndex,
         trans->d_page2particle, trans->d_particle2cell, particlePtr->d_indices, particlePtr->d_indexTrans, particlePtr->d_orderedPos, particlePtr->d_vol,
-        grid->d_channels, trans->d_adjPage, dt, material->parabolic_M);
+        particlePtr->d_FP, grid->d_channels, trans->d_adjPage, dt, material->parabolic_M);
 
 
 }
 
 
 
-void preCondition_CG(
-    const T dt,
-    Model& model,
+void applyPreconditioner(
     std::unique_ptr<SPGrid>& grid,
     std::unique_ptr<DomainTransformer>& trans)
 {
-
-    const unsigned int blockNum = (unsigned int)trans->_numVirtualPage;
-    const unsigned int threadNum = 256;
-
-    auto& particlePtr = model.getParticlesPtr();
-    auto& materialPtr = model.getMaterialPtr();
-    auto material = (ElasticMaterial*)materialPtr.get();
-
-
-
-    preConditionP2G_APIC << <blockNum, threadNum >> > (particlePtr->_numParticle, (const int*)trans->d_targetPage, (const int*)trans->d_virtualPageOffset,
-        particlePtr->d_smallestNodeIndex,
-        trans->d_page2particle, trans->d_particle2cell, particlePtr->d_indices, particlePtr->d_indexTrans, particlePtr->d_orderedPos, particlePtr->d_vol, particlePtr->d_FP,
-        grid->d_channels, trans->d_adjPage, dt, material->parabolic_M);
-
 
     precondition_subd << < trans->_numTotalPage, 64 >> > (grid->d_channels, grid->d_grid_r, grid->d_grid_mr);
 
@@ -742,26 +816,27 @@ void Ax_CG(
     auto material = (ElasticMaterial*)materialPtr.get();
 
 
-    AxG2P_APIC << <blockNum, threadNum >> > (particlePtr->_numParticle, 0.5*DX, (const int*)trans->d_targetPage, (const int*)trans->d_virtualPageOffset,
+    applyPhaseFieldOperator << <blockNum, threadNum >> > (particlePtr->_numParticle, (const int*)trans->d_targetPage, (const int*)trans->d_virtualPageOffset,
         particlePtr->d_smallestNodeIndex,
-        trans->d_page2particle, trans->d_particle2cell, particlePtr->d_indices, particlePtr->d_indexTrans, particlePtr->d_orderedPos, particlePtr->d_vol, particlePtr->d_orderedCol,
-        grid->d_grid_s, trans->d_adjPage);
-
-    
-
-    AxP2G_APIC << <blockNum, threadNum >> > (particlePtr->_numParticle, (const int*)trans->d_targetPage, (const int*)trans->d_virtualPageOffset,
-        particlePtr->d_smallestNodeIndex,
-        trans->d_page2particle, trans->d_particle2cell, particlePtr->d_indices, particlePtr->d_indexTrans, particlePtr->d_orderedPos, particlePtr->d_orderedCol, particlePtr->d_vol,
+        trans->d_page2particle, trans->d_particle2cell, particlePtr->d_indices, particlePtr->d_indexTrans, particlePtr->d_orderedPos, 0.5*DX, particlePtr->d_vol,
         grid->d_grid_q, particlePtr->d_FP, grid->d_grid_s, trans->d_adjPage, dt, material->parabolic_M);
-
-
-    //precondition_subd << < trans->_numTotalPage, 64 >> > (grid->d_channels, grid->d_grid_r, grid->d_grid_mr);
-
 }
 
 
-ExplicitTimeIntegrator::ExplicitTimeIntegrator(int numParticle, T* dMemTrunk) :
-    MPMTimeIntegrator(numParticle, dMemTrunk) {}
+ExplicitTimeIntegrator::ExplicitTimeIntegrator(int numParticle) :
+    MPMTimeIntegrator(numParticle) {
+    CUDA_SAFE_CALL(cudaEventCreate(&_timingStart));
+    CUDA_SAFE_CALL(cudaEventCreate(&_preprocessEnd));
+    CUDA_SAFE_CALL(cudaEventCreate(&_simulationEnd));
+    CUDA_SAFE_CALL(cudaEventCreate(&_reorderEnd));
+}
+
+ExplicitTimeIntegrator::~ExplicitTimeIntegrator() {
+    CUDA_SAFE_CALL(cudaEventDestroy(_timingStart));
+    CUDA_SAFE_CALL(cudaEventDestroy(_preprocessEnd));
+    CUDA_SAFE_CALL(cudaEventDestroy(_simulationEnd));
+    CUDA_SAFE_CALL(cudaEventDestroy(_reorderEnd));
+}
 
 
 void ExplicitTimeIntegrator::computeForceCoefficient(Model& model) {
@@ -780,7 +855,7 @@ void ExplicitTimeIntegrator::computeForceCoefficient(Model& model) {
     computeContributionNeoHookean << <numblock, numthread >> > (DX, particlePtr->d_FP, particlePtr->_numParticle, particlePtr->d_F, particlePtr->d_maxPsi, particlePtr->d_phase_C,
         material->_kappa, material->_mu, material->_volume, d_contribution);
 #elif (Energy_Model == 2)
-    applyVonMises << <numblock, numthread >> > (particlePtr->d_g, particlePtr->d_alpha, material->_lambda, material->_mu, DX, particlePtr->d_FP, particlePtr->_numParticle, particlePtr->d_F, particlePtr->d_maxPsi, particlePtr->d_phase_C,
+    applyVonMises << <numblock, numthread >> > (particlePtr->d_g, particlePtr->d_alpha, material->_lambda, material->_mu, DX, particlePtr->d_FP, particlePtr->d_vol, particlePtr->_numParticle, particlePtr->d_F, particlePtr->d_maxPsi, particlePtr->d_phase_C,
         material->_kappa, material->_volume, d_contribution);
 #endif
 }
@@ -798,25 +873,18 @@ void ExplicitTimeIntegrator::computeParticlePhase_vol(Model& model) {
 void ExplicitTimeIntegrator::integrate(float* simulationTime, float* preprocessTime, const T dt, Model& model, std::unique_ptr<SPGrid>& grid, std::unique_ptr<DomainTransformer>& trans) {
     
     auto& particles = model.getParticlesPtr();
-	cudaEvent_t start, end0,end1,end2;
-	(cudaEventCreate(&start));
-	(cudaEventCreate(&end0));
-	(cudaEventCreate(&end1));
-	(cudaEventCreate(&end2));
+	_lastCgIterations = 0;
 	float time1,time2,time3;
 
-	cudaEventRecord(start);
+	CUDA_SAFE_CALL(cudaEventRecord(_timingStart));
 
     trans->rebuild();
 
-	cudaEventRecord(end0);
+	CUDA_SAFE_CALL(cudaEventRecord(_preprocessEnd));
     computeCellIndex(trans, particles);
     computeForceCoefficient(model);
-    CUDA_SAFE_CALL(cudaDeviceSynchronize());
     transferP2G(dt, particles, grid, trans);
-    CUDA_SAFE_CALL(cudaDeviceSynchronize());
     updateGrid(dt, grid, trans);
-    CUDA_SAFE_CALL(cudaDeviceSynchronize());
     bool update_phase_field = true;
 
 #if (Energy_Model == 0)
@@ -829,8 +897,10 @@ void ExplicitTimeIntegrator::integrate(float* simulationTime, float* preprocessT
         /////////////////CG_SOLVER////////////////////////
         //////////////////////////////////////////////////
 		T cg_dt = dt;
+#if (Energy_Model != 2)
         computeParticlePhase_vol(model);
-        transferVolP2G(cg_dt, model, grid, trans);//rhs
+#endif
+        assemblePhaseFieldSystem(cg_dt, model, grid, trans);
         int numbers = trans->_numTotalPage * 64;
 		int threadNumA = 256;
 		int blockNumA = (numbers + threadNumA - 1) / threadNumA;
@@ -840,20 +910,21 @@ void ExplicitTimeIntegrator::integrate(float* simulationTime, float* preprocessT
         int maxIterationTimes = cg_max_iterations;
         T convergence_norm = 0;
         transGrid_to_vector_kernel << < trans->_numTotalPage, 64 >> > (grid->d_channels, grid->d_grid_r, 10);
-        getNorm_b(grid->d_grid_r, grid->d_grid_temp, &convergence_norm, numbers);
-        // Relative stopping criterion: ||r_k|| <= cg_tolerance * ||r_0||.
-        // An absolute threshold is unreachable in float precision for
-        // million-DOF systems and forces the full 100 iterations every step.
-        const T tolerance = cg_tolerance * convergence_norm;
-      
+
 		setArray << <blockNumA, threadNumA >> > (grid->d_grid_mr, numbers, 0.f);
-        preCondition_CG(cg_dt, model, grid, trans);
+        applyPreconditioner(grid, trans);
 
         CUDA_SAFE_CALL(cudaMemcpy(grid->d_grid_s, grid->d_grid_mr, sizeof(T) * numbers, cudaMemcpyDeviceToDevice));
 
         T rho_old;
-        getDotProduct(grid->d_grid_r, grid->d_grid_mr, grid->d_grid_temp, &rho_old, numbers);
+        getNormAndDotProduct(grid->d_grid_r, grid->d_grid_mr,
+            grid->d_grid_temp, grid->d_grid_q, &convergence_norm, &rho_old, numbers);
+        // Relative stopping criterion: ||r_k|| <= cg_tolerance * ||r_0||.
+        // An absolute threshold is unreachable in float precision for
+        // million-DOF systems and forces the full iteration cap every step.
+        const T tolerance = cg_tolerance * convergence_norm;
         for (int iterations = 0; iterations < maxIterationTimes; iterations++) {
+			_lastCgIterations = iterations + 1;
 			setArray << <blockNumA, threadNumA >> > (grid->d_grid_q, numbers, 0.f);
             Ax_CG(cg_dt, model, grid, trans);
             T s_dot_q;
@@ -865,17 +936,17 @@ void ExplicitTimeIntegrator::integrate(float* simulationTime, float* preprocessT
             }
             T alpha = rho_old / s_dot_q;
 
-            cal_grid_l_vad_kernel << < trans->_numTotalPage, 64 >> > (grid->d_channels, alpha, grid->d_grid_s, grid->d_grid_x);
-            cal_grid_l_sub2Zero_kernel << < trans->_numTotalPage, 64 >> > (grid->d_channels, alpha, grid->d_grid_q, grid->d_grid_r);
+            update_solution_residual_kernel << < trans->_numTotalPage, 64 >> > (
+                grid->d_channels, alpha, grid->d_grid_s, grid->d_grid_q, grid->d_grid_x, grid->d_grid_r);
             
             getNorm_b(grid->d_grid_r, grid->d_grid_temp, &convergence_norm, numbers);
 
             // Also break on NaN: !(x >= 0) is true for NaN, and without this
-            // a poisoned residual would spin for all 100 iterations.
+            // a poisoned residual would spin through the full iteration cap.
             if (/*!(convergence_norm >= 0.f) || */convergence_norm < tolerance) {
                 break;
             }
-            preCondition_CG(cg_dt, model, grid, trans);
+            applyPreconditioner(grid, trans);
 
             T rho;
 
@@ -896,21 +967,15 @@ void ExplicitTimeIntegrator::integrate(float* simulationTime, float* preprocessT
     resolveCollision(grid, trans);
     
     transferG2P(dt, particles, grid, trans);
-	cudaEventRecord(end1);
+	CUDA_SAFE_CALL(cudaEventRecord(_simulationEnd));
     particles->reorder();
-	cudaEventRecord(end2);
-	cudaDeviceSynchronize();
+	CUDA_SAFE_CALL(cudaEventRecord(_reorderEnd));
+	CUDA_SAFE_CALL(cudaEventSynchronize(_reorderEnd));
 
-	(cudaEventElapsedTime(&time1, start, end0));
-	(cudaEventElapsedTime(&time2, end0, end1));
-	(cudaEventElapsedTime(&time3, end1, end2));
+	CUDA_SAFE_CALL(cudaEventElapsedTime(&time1, _timingStart, _preprocessEnd));
+	CUDA_SAFE_CALL(cudaEventElapsedTime(&time2, _preprocessEnd, _simulationEnd));
+	CUDA_SAFE_CALL(cudaEventElapsedTime(&time3, _simulationEnd, _reorderEnd));
 	*simulationTime = time2;
 	*preprocessTime = time1;
 	*preprocessTime += time3;
-
-
-	(cudaEventDestroy(start));
-	(cudaEventDestroy(end0));
-	(cudaEventDestroy(end1));
-	(cudaEventDestroy(end2));
 }

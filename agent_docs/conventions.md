@@ -39,13 +39,20 @@
 4. **Channel semantics**: the authoritative description is the CH_STRUCT comment in
    Setting.h; ch7/ch9 are polymorphic (meaning changes between pipeline stages) —
    check data-layout.md section 4 before reading/writing them.
-5. **d_memTrunk** layout contract: data-layout.md section 2.
+5. **d_memTrunk / double-buffer / d_sortScratch** layout contract: data-layout.md section 2.
 6. Physics formulas and constitutive parameters belong to the paper: **change
    structure, never numbers.** Suspected formula errors go to known-issues.md and
    get confirmed with the author.
 7. Float robustness: keep the degenerate-cell guards in `updateGrid_kernel`
    (mass/weight thresholds) and the CG breakdown guards (data-layout.md section 6)
    intact — they are what makes float builds usable.
+8. Device math/bit operations: in `__host__ __device__` templates, do not assume that
+   an MSVC `std::<math>` float overload is device-callable; inspect NVCC warnings and
+   prefer an explicitly device-safe equivalent. Never shift an integer by its bit width
+   (the P2G lane-31 `uint32 << 32` bug is the reference failure).
+9. Headless isolation: when `GMPM_HEADLESS=1`, no file under `render/` or
+   `third_party/lodepng/`, no graphics package, and no particle color storage/kernel code
+   may participate in the target. Keep shared CLI functionality under `app/`.
 
 ## Git
 

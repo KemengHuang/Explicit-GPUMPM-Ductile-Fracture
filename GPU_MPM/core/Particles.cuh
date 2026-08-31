@@ -7,7 +7,7 @@
 // particle sorting / velocity-reduction kernels (kernels/ParticleKernel.cu).
 //
 // This class does not own the hash table (d_keyTable/d_valTable) nor the
-// scratch buffer d_memTrunk; both are allocated by MPMSimulator and shared
+// alternate F/B store d_memTrunk; both are allocated by MPMSimulator and shared
 // with SPGrid / DomainTransformer / the time integrator. Ownership rules and
 // buffer layouts are documented in agent_docs/data-layout.md.
 class Particles {
@@ -20,8 +20,7 @@ public:
     void    sort_by_offsets(const unsigned int& blockNum, const unsigned int threadNum);
     void	reorder();
 	void    getMaxParticleVel_c(T* maxVelSqared);
-    // Copies positions and colors back to host for rendering.
-    void Attribs_Back_Host(std::vector<vector3T>& h_pos);
+    void Positions_Back_Host(std::vector<vector3T>& h_pos);
 public:
     /// input
     unsigned int     _numParticle;
@@ -33,7 +32,6 @@ public:
 
     vector3T* d_pos;
     vector3T* d_orderedPos;
-    vector3T* d_orderedCol;
     vector3T* d_orderedVel;
     int3* d_smallestNodeIndex;
 
@@ -52,10 +50,13 @@ public:
     int   _tableSize;
     T* d_F;                             ///< deformation gradient, 9 scalars per particle
     T* d_B;                             ///< APIC affine matrix, 9 scalars per particle
+    T* d_nextF;                         ///< inactive deformation-gradient buffer
+    T* d_nextB;                         ///< inactive APIC-affine buffer
     T* d_vol;                           ///< current volume (vol0 * det F)
     T* d_FP;                            ///< phase-field coefficient of the Poisson equation
 
-    T* d_memTrunk;                      ///< shared scratch, owned by MPMSimulator
+    T* d_memTrunk;                      ///< alternate F/B backing store, owned by MPMSimulator
+    unsigned char* d_sortScratch;       ///< private key/index/reorder scratch
     unsigned long long* d_keyTable;     ///< hash keys (page morton codes), owned by MPMSimulator
     int* d_valTable;                    ///< hash values (sparse page ids), owned by MPMSimulator
     unsigned long long* _dmasks;
@@ -67,6 +68,11 @@ public:
     T* d_g;                             ///< phase-field degradation function value
     T* d_alpha;                         ///< equivalent plastic strain (hardening variable)
 
-    unsigned int* h_color;              ///< host-side RGBA per particle
+#if !GMPM_HEADLESS
     unsigned int* d_color;
+#endif
+
+private:
+    T* d_FAllocation;                   ///< owning pointer; d_F/d_nextF are swapped aliases
+    T* d_BAllocation;                   ///< owning pointer; d_B/d_nextB are swapped aliases
 };

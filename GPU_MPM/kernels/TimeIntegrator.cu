@@ -2,6 +2,7 @@
 #include"kernels/cuda_tools.h"
 #include"kernels/P2GKernel.cuh"
 #include"kernels/G2PKernel.cuh"
+#include <utility>
 
 __device__ int Bit_Pack_Mine(const unsigned long long& mask, const unsigned long long& data) {
     unsigned long long uldata = data; int count = 0; unsigned long long ulresult = 0;
@@ -142,8 +143,8 @@ void collideWithGround(unsigned long long* masks,
 
 
 
-MPMTimeIntegrator::MPMTimeIntegrator(int numParticle, T* dMemTrunk) :
-    _numParticle(numParticle), d_memTrunk(dMemTrunk)
+MPMTimeIntegrator::MPMTimeIntegrator(int numParticle) :
+    _numParticle(numParticle)
 {
     CUDA_SAFE_CALL(cudaMalloc((void**)&d_contribution, sizeof(T) * numParticle * 9));
 }
@@ -171,7 +172,7 @@ void MPMTimeIntegrator::transferP2G(
     std::unique_ptr<SPGrid>& grid,
     std::unique_ptr<DomainTransformer>& trans)
 {
-    grid->clear();
+    grid->clear(trans->_numTotalPage);
     const unsigned int blockNum = (unsigned int)trans->_numVirtualPage;
     const unsigned int threadNum = 256;
 
@@ -189,8 +190,8 @@ void MPMTimeIntegrator::transferP2G(
         geometry->d_phase_C, 
         geometry->d_orderedMass,
         geometry->d_orderedVel, 
-        geometry->d_B, 
-        grid->d_channels, 
+        geometry->d_B,
+        grid->d_channels,
         trans->d_adjPage);
 
 }
@@ -226,14 +227,17 @@ void MPMTimeIntegrator::transferG2P(const T dt, std::unique_ptr<Particles>& geom
         geometry->d_indexTrans, 
         geometry->d_orderedPos, 
         geometry->d_phase_C, 
-        geometry->d_phase_C_sort, 
+        geometry->d_phase_C_sort,
+#if !GMPM_HEADLESS
+        geometry->d_color,
+#endif
         geometry->d_orderedVel, 
         grid->d_channels, 
-        geometry->d_F, 
-        geometry->d_B,
-        d_memTrunk, dt, 
+        geometry->d_F,
+        geometry->d_nextF,
+        geometry->d_nextB, dt,
         trans->d_adjPage);
-    CUDA_SAFE_CALL(cudaMemcpy(geometry->d_phase_C, geometry->d_phase_C_sort, sizeof(T) * geometry->_numParticle, cudaMemcpyDeviceToDevice));
-    CUDA_SAFE_CALL(cudaMemcpy(geometry->d_F, d_memTrunk, sizeof(T) * geometry->_numParticle * 9, cudaMemcpyDeviceToDevice));
-    CUDA_SAFE_CALL(cudaMemcpy(geometry->d_B, d_memTrunk + geometry->_numParticle * 9, sizeof(T) * geometry->_numParticle * 9, cudaMemcpyDeviceToDevice));
+    std::swap(geometry->d_phase_C, geometry->d_phase_C_sort);
+    std::swap(geometry->d_F, geometry->d_nextF);
+    std::swap(geometry->d_B, geometry->d_nextB);
 }

@@ -105,7 +105,12 @@ namespace __GEIGEN__
         {
             T d = (T)0.5 * (a1 - a2);
             T bs = b1 * b1;
-            T mu = a2 - std::copysign(bs / (std::abs(d) + std::sqrt(d * d + bs)), d);
+            const T shiftMagnitude = bs / (std::abs(d) + std::sqrt(d * d + bs));
+            // MSVC 19.51 resolves std::copysign to a host-only CRT function
+            // even in this host/device routine.  Preserve the same sign rule
+            // explicitly so the Wilkinson shift is valid in device code.
+            const T signedShift = d >= (T)0 ? shiftMagnitude : -shiftMagnitude;
+            T mu = a2 - signedShift;
             return mu;
         }
 

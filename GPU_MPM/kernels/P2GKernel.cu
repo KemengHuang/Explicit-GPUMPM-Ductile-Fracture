@@ -18,7 +18,7 @@ void reduce_and_atomic_add(T& val,
     if (bBoundary) atomicAdd(dst, val);
 }
 
-__global__ void P2G_APIC(
+__global__ __launch_bounds__(256, 3) void P2G_APIC(
     const int numParticle,
     const int* d_targetPages,
     const int* d_virtualPageOffsets,
@@ -65,7 +65,9 @@ __global__ void P2G_APIC(
     unsigned int activeMask = __ballot_sync(0xffffffff, hasParticle);
     unsigned int mark = __ballot_sync(0xffffffff, bBoundary); // a bit-mask 
     mark = __brev(mark);
-    unsigned int interval = min(__clz(mark << (laneid + 1)), 31 - laneid);
+    // Shifting a 32-bit value by 32 at lane 31 is undefined and can make
+    // segmented-reduction code generation compiler-dependent.
+    unsigned int interval = laneid == 31 ? 0 : min(__clz(mark << (laneid + 1)), 31 - laneid);
     mark = interval;
     for (int iter = 1; iter & 0x1f; iter <<= 1) {
         int tmp = __shfl_down_sync(0xffffffff, mark, iter);
@@ -211,11 +213,12 @@ __global__ void P2G_APIC(
 
         for (int ii = 0; ii < 10; ++ii)
             if (buffer[ii][bidx][bidy][bidz] != 0)
-                atomicAdd((T*)((unsigned long long)d_channels[ii] + page_idx * MEMOFFSET) + (ci * 16 + cj * 4 + ck), buffer[ii][bidx][bidy][bidz]);
+                atomicAdd((T*)((unsigned long long)d_channels[ii] + page_idx * MEMOFFSET) +
+                    (ci * 16 + cj * 4 + ck), buffer[ii][bidx][bidy][bidz]);
     }
 }
 
-__global__ void volP2G_APIC(
+__global__ void phaseFieldP2G_APIC(
     const int numParticle,
     const int* d_targetPages,
     const int* d_virtualPageOffsets,
@@ -227,20 +230,19 @@ __global__ void volP2G_APIC(
     int* d_indexTrans,
     vector3T* d_sorted_positions,
     T* d_sorted_vol,
+    T* d_sorted_FP,
     T** d_channels,
     int** d_adjPage,
     T dt,
     T parabolic_M)
 {
-    __shared__ T buffer[2][6][6][6];
+    // RHS, current phase field, and the Jacobi diagonal are assembled from
+    // the same particle stencil.  Keeping them in one kernel avoids a second
+    // weight pass and a second set of global atomics.
+    __shared__ T buffer[3][6][6][6];
 
 
     int pageid = d_targetPages[blockIdx.x] - 1;
-
-    int cellid = (6 * 6 * 6 + blockDim.x - 1) / blockDim.x;
-    for (int i = 0; i < cellid; ++i)
-        if (blockDim.x * i + threadIdx.x < 6 * 6 * 6)
-            *((&buffer[0][0][0][0]) + blockDim.x * i + threadIdx.x) = (T)0;
 
     int bidx = threadIdx.x / 36;
     int bidy = (threadIdx.x % 36) / 6;
@@ -257,14 +259,16 @@ __global__ void volP2G_APIC(
 
     if (threadIdx.x < 216) {
         int page_idx = block ? d_adjPage[block - 1][pageid] : pageid;
+        buffer[0][bidx][bidy][bidz] = 0;
         buffer[1][bidx][bidy][bidz] =
             *((T*)((unsigned long long)d_channels[7] + (int)page_idx * MEMOFFSET) + (ci * 16 + cj * 4 + ck));
+        buffer[2][bidx][bidy][bidz] = 0;
     }
 
     __syncthreads();
 
 
-    cellid = d_block_offsets[pageid];
+    int cellid = d_block_offsets[pageid];
     int relParid = 256 * (blockIdx.x - d_virtualPageOffsets[pageid]) + threadIdx.x;
     int parid = cellid + relParid;
 
@@ -285,7 +289,7 @@ __global__ void volP2G_APIC(
     unsigned int activeMask = __ballot_sync(0xffffffff, hasParticle);
     unsigned int mark = __ballot_sync(0xffffffff, bBoundary); // a bit-mask 
     mark = __brev(mark);
-    unsigned int interval = min(__clz(mark << (laneid + 1)), 31 - laneid);
+    unsigned int interval = laneid == 31 ? 0 : min(__clz(mark << (laneid + 1)), 31 - laneid);
     mark = interval;
     for (int iter = 1; iter & 0x1f; iter <<= 1) {
         int tmp = __shfl_down_sync(0xffffffff, mark, iter);
@@ -325,22 +329,25 @@ __global__ void volP2G_APIC(
         smallest_node[2] = smallest_node[2] & 0x3;
 
         T p_vol = d_sorted_vol[parid_trans];
+        T p_fp = d_sorted_FP[parid_trans];
         T val;
         T g_c;
-        T tmp;
         for (int i = 0; i < 3; ++i) {
             for (int j = 0; j < 3; ++j) {
                 for (int k = 0; k < 3; ++k) {
 
+                    const T weight = wOneD[0][i] * wOneD[1][j] * wOneD[2][k];
                     g_c = buffer[1][smallest_node[0] + i][smallest_node[1] + j][smallest_node[2] + k];
 
-                    val = p_vol * wOneD[0][i] * wOneD[1][j] * wOneD[2][k] * (g_c / dt + parabolic_M);
-                    for (int iter = 1; iter <= mark; iter <<= 1) {
-                        tmp = __shfl_down_sync(activeMask, val, iter);
-                        if (interval >= iter) val += tmp;
-                    }
-                    if (bBoundary)
-                        atomicAdd(&(buffer[0][smallest_node[0] + i][smallest_node[1] + j][smallest_node[2] + k]), val);
+                    val = p_vol * weight * (g_c / dt + parabolic_M);
+                    reduce_and_atomic_add(val,
+                        &buffer[0][smallest_node[0] + i][smallest_node[1] + j][smallest_node[2] + k],
+                        mark, interval, bBoundary, activeMask);
+
+                    val = p_vol * weight * (p_fp * parabolic_M + (1.f / dt));
+                    reduce_and_atomic_add(val,
+                        &buffer[2][smallest_node[0] + i][smallest_node[1] + j][smallest_node[2] + k],
+                        mark, interval, bBoundary, activeMask);
                 }
             }
         }
@@ -350,144 +357,12 @@ __global__ void volP2G_APIC(
         int page_idx = block ? d_adjPage[block - 1][pageid] : pageid;
         if (buffer[0][bidx][bidy][bidz] != 0)
             atomicAdd((T*)((unsigned long long)d_channels[10] + page_idx * MEMOFFSET) + (ci * 16 + cj * 4 + ck), buffer[0][bidx][bidy][bidz]);
+        if (buffer[2][bidx][bidy][bidz] != 0)
+            atomicAdd((T*)((unsigned long long)d_channels[11] + page_idx * MEMOFFSET) + (ci * 16 + cj * 4 + ck), buffer[2][bidx][bidy][bidz]);
     }
 }
 
-__global__ void preConditionP2G_APIC(
-    const int numParticle,
-    const int* d_targetPages,
-    const int* d_virtualPageOffsets,
-    const int3* smallest_nodes,
-
-    int* d_block_offsets,
-    int* d_cellids,
-    int* d_indices,
-    int* d_indexTrans,
-    vector3T* d_sorted_positions,
-    T* d_sorted_vol,
-    T* d_sorted_FP,
-    T** d_channels,
-    int** d_adjPage,
-    T dt,
-    T parabolic_M)
-{
-    __shared__ T buffer[6][6][6];
-
-    int cellid = (6 * 6 * 6 + blockDim.x - 1) / blockDim.x;
-    for (int i = 0; i < cellid; ++i)
-        if (blockDim.x * i + threadIdx.x < 6 * 6 * 6)
-            *((&buffer[0][0][0]) + blockDim.x * i + threadIdx.x) = (T)0;
-
-    __syncthreads();
-
-    int pageid = d_targetPages[blockIdx.x] - 1;
-
-    cellid = d_block_offsets[pageid];
-    int relParid = 256 * (blockIdx.x - d_virtualPageOffsets[pageid]) + threadIdx.x;
-    int parid = cellid + relParid;
-
-    int laneid = threadIdx.x & 0x1f;
-    bool hasParticle = relParid < d_block_offsets[pageid + 1] - d_block_offsets[pageid];
-    bool bBoundary;
-    if (hasParticle)
-    {
-        cellid = d_cellids[parid] - 1;
-        bBoundary = laneid == 0 || cellid + 1 != d_cellids[parid - 1];
-    }
-    else
-        bBoundary = true;
-
-    // Explicitly computed set of lanes that will execute the in-branch
-    // segmented reductions below. Replaces __activemask(), which is only a
-    // point-in-time query and is not a stable participation mask.
-    unsigned int activeMask = __ballot_sync(0xffffffff, hasParticle);
-    unsigned int mark = __ballot_sync(0xffffffff, bBoundary); // a bit-mask 
-    mark = __brev(mark);
-    unsigned int interval = min(__clz(mark << (laneid + 1)), 31 - laneid);
-    mark = interval;
-    for (int iter = 1; iter & 0x1f; iter <<= 1) {
-        int tmp = __shfl_down_sync(0xffffffff, mark, iter);
-        mark = tmp > mark ? tmp : mark; /*if (tmp > mark) mark = tmp;*/
-    }
-    mark = __shfl_sync(0xffffffff, mark, 0);
-    __syncthreads();
-
-    int smallest_node[3];
-
-    if (relParid < d_block_offsets[pageid + 1] - d_block_offsets[pageid]) {
-        T wOneD[3][3];
-
-        smallest_node[0] = smallest_nodes[cellid].x;
-        smallest_node[1] = smallest_nodes[cellid].y;
-        smallest_node[2] = smallest_nodes[cellid].z;
-
-        int parid_trans = d_indexTrans[parid];
-
-        T xp[3];
-        xp[0] = d_sorted_positions[parid].x - smallest_node[0] * dx;
-        xp[1] = d_sorted_positions[parid].y - smallest_node[1] * dx;
-        xp[2] = d_sorted_positions[parid].z - smallest_node[2] * dx;
-
-        for (int v = 0; v < 3; ++v) {
-            T d0 = xp[v] * one_over_dx;
-            T z = ((T)1.5 - d0);
-            wOneD[v][0] = (T)0.5 * z * z;
-            d0 = d0 - 1;
-            wOneD[v][1] = (T)0.75 - d0 * d0;
-            z = (T)1.5 - (1 - d0);
-            wOneD[v][2] = (T)0.5 * z * z;
-        }
-
-        smallest_node[0] = smallest_node[0] & 0x3;
-        smallest_node[1] = smallest_node[1] & 0x3;
-        smallest_node[2] = smallest_node[2] & 0x3;
-
-        T vol = d_sorted_vol[parid_trans];
-        T FP = d_sorted_FP[parid_trans];
-        T val;
-        T tmp;
-        for (int i = 0; i < 3; ++i) {
-            for (int j = 0; j < 3; ++j) {
-                for (int k = 0; k < 3; ++k) {
-                    val = vol * wOneD[0][i] * wOneD[1][j] * wOneD[2][k] * (FP * parabolic_M + (1.f / dt));
-                    for (int iter = 1; iter <= mark; iter <<= 1) {
-                        tmp = __shfl_down_sync(activeMask, val, iter);
-                        if (interval >= iter) val += tmp;
-                    }
-                    if (bBoundary)
-                        atomicAdd(&(buffer[smallest_node[0] + i][smallest_node[1] + j][smallest_node[2] + k]), val);
-                }
-            }
-        }
-    }
-    __syncthreads();
-
-
-    if (threadIdx.x < 216) {
-        int bidx = threadIdx.x / 36;
-        int bidy = (threadIdx.x % 36) / 6;
-        int bidz = threadIdx.x % 6;
-
-        int ci = bidx % 4;
-        int cj = bidy % 4;
-        int ck = bidz % 4;
-
-        int bi = bidx / 4;
-        int bj = bidy / 4;
-        int bk = bidz / 4;
-        int block = (bi << 2) | (bj << 1) | bk;
-        int page_idx = block ? d_adjPage[block - 1][pageid] : pageid;
-
-
-        if (buffer[bidx][bidy][bidz] != 0)
-            atomicAdd((T*)((unsigned long long)d_channels[11] + page_idx * MEMOFFSET) + (ci * 16 + cj * 4 + ck), buffer[bidx][bidy][bidz]);
-    }
-}
-
-
-
-
-__global__ void AxP2G_APIC(
+__global__ void applyPhaseFieldOperator(
     const int numParticle,
     const int* d_targetPages,
     const int* d_virtualPageOffsets,
@@ -497,7 +372,7 @@ __global__ void AxP2G_APIC(
     int* d_indices,
     int* d_indexTrans,
     vector3T* d_sorted_positions,
-    vector3T* d_sorted_col,
+    T L0,
     T* d_sorted_vol,
     T* d_ax,
     T* d_FP,
@@ -557,7 +432,7 @@ __global__ void AxP2G_APIC(
     unsigned int activeMask = __ballot_sync(0xffffffff, hasParticle);
     unsigned int mark = __ballot_sync(0xffffffff, bBoundary); // a bit-mask 
     mark = __brev(mark);
-    unsigned int interval = min(__clz(mark << (laneid + 1)), 31 - laneid);
+    unsigned int interval = laneid == 31 ? 0 : min(__clz(mark << (laneid + 1)), 31 - laneid);
     mark = interval;
     for (int iter = 1; iter & 0x1f; iter <<= 1) {
         int tmp = __shfl_down_sync(0xffffffff, mark, iter);
@@ -614,7 +489,29 @@ __global__ void AxP2G_APIC(
 
         T p_vol = d_sorted_vol[parid_trans];
         T p_fp = d_FP[parid_trans];
-        vector3T col = d_sorted_col[parid_trans];
+        vector3T col = { 0, 0, 0 };
+
+        // Apply the grid-to-particle gradient part of A in registers.  The
+        // previous implementation wrote this vector to global memory and
+        // launched a second virtual-page kernel to read it back.
+        for (int i = 0; i < 3; ++i) {
+            for (int j = 0; j < 3; ++j) {
+                for (int k = 0; k < 3; ++k) {
+                    T wg[3];
+                    wg[0] = wgOneD[0][i] * wOneD[1][j] * wOneD[2][k];
+                    wg[1] = wOneD[0][i] * wgOneD[1][j] * wOneD[2][k];
+                    wg[2] = wOneD[0][i] * wOneD[1][j] * wgOneD[2][k];
+                    const T g_c = buffer[1][smallest_node[0] + i][smallest_node[1] + j][smallest_node[2] + k];
+                    col.x += wg[0] * g_c;
+                    col.y += wg[1] * g_c;
+                    col.z += wg[2] * g_c;
+                }
+            }
+        }
+        const T gradientScale = p_vol * 4.f * L0 * L0;
+        col.x *= gradientScale;
+        col.y *= gradientScale;
+        col.z *= gradientScale;
 
         T val;
         T wg[3];

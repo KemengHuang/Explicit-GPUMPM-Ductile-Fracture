@@ -3,6 +3,7 @@
 #include <thrust/device_ptr.h>
 #include <thrust/sort.h>
 #include"kernels/CudaKernelTools.cuh"
+#include <utility>
 
 
 /*******************************************************************************************************/
@@ -163,18 +164,6 @@ __global__ void gather1D(int numParticle, const int* _map, const T* _ori, T* _or
 
 }
 
-__global__ void updateColor(int numParticle, T* _ph, unsigned int* mcolor) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= numParticle) return;
-    T pha = _ph[idx];
-
-    mcolor[idx] = (static_cast<unsigned int>((1) * 255) << 24) |
-        (static_cast<unsigned int>((pha * 0.5f) * 255.0f) << 16) |
-        (static_cast<unsigned int>(((1) * 0.5f) * 255.0f) << 8) |
-        static_cast<unsigned int>(((1 - pha) * 0.5f) * 255.0f);
-
-}
-
 __global__
 void mymaxF(T* mem, int numbers) {
     int idof = blockIdx.x * blockDim.x;
@@ -267,7 +256,7 @@ void Particles::getMaxParticleVel_c(T* maxVelSqared) {
         blockNum = (numP + threadNum - 1) / threadNum;
 
     }
-    cudaMemcpy(maxVelSqared, velSqu, sizeof(T), cudaMemcpyDeviceToHost);
+    CUDA_SAFE_CALL(cudaMemcpy(maxVelSqared, velSqu, sizeof(T), cudaMemcpyDeviceToHost));
 }
 void Particles::initialize_kernel(const T* h_mass, const vector3T* h_pos, vector3T* h_vel) {
 
@@ -303,10 +292,12 @@ void Particles::sort_by_offsets(const unsigned int& blockNum, const unsigned int
     //////////////////////////////////////////////////////////////////////////////////////////////////////////
 ///////////////////////////////////////SORT_OFFSET////////////////////////////////////////////////////////
 //////////////////////////////////////////////////////////////////////////////////////////////////////////
-    CUDA_SAFE_CALL(cudaMemcpy((unsigned long long*)d_memTrunk + _numParticle, d_indices, sizeof(int) * _numParticle, cudaMemcpyDeviceToDevice));
+    auto* scratchKeys = reinterpret_cast<unsigned long long*>(d_sortScratch);
+    auto* scratchIndices = reinterpret_cast<int*>(d_sortScratch + sizeof(unsigned long long) * _numParticle);
+    CUDA_SAFE_CALL(cudaMemcpy(scratchIndices, d_indices, sizeof(int) * _numParticle, cudaMemcpyDeviceToDevice));
     /// histogram sort (substitution of radix sort)
     CUDA_SAFE_CALL(cudaMemset(d_numBucket, 0, sizeof(int)));
-    CUDA_SAFE_CALL(cudaMemset(d_keyTable, 0xffffffffffffffff, sizeof(unsigned long long) * _tableSize));
+    CUDA_SAFE_CALL(cudaMemset(d_keyTable, 0xff, sizeof(unsigned long long) * _tableSize));
     // to write for sorting optimization
 
     
@@ -331,16 +322,16 @@ void Particles::sort_by_offsets(const unsigned int& blockNum, const unsigned int
     CUDA_SAFE_CALL(cudaMemset(d_bucketSizes, 0, sizeof(int) * _numBucket));
 
 
-    CUDA_SAFE_CALL(cudaMemcpy(d_memTrunk, cell_id, sizeof(unsigned long long) * _numParticle, cudaMemcpyDeviceToDevice));
+    CUDA_SAFE_CALL(cudaMemcpy(scratchKeys, cell_id, sizeof(unsigned long long) * _numParticle, cudaMemcpyDeviceToDevice));
 
 
     reorderKey << <blockNum, threadNum >> > (_numParticle, (const int*)d_particle2bucket, (const int*)d_bucketOffsets, d_bucketSizes,
-        (const unsigned long long*)d_memTrunk, cell_id, d_indices);
+        (const unsigned long long*)scratchKeys, cell_id, d_indices);
 
 
     // d_indexTrans from last timestep to current
     CUDA_SAFE_CALL(cudaMemcpy(d_indexTrans, d_indices, sizeof(int) * _numParticle, cudaMemcpyDeviceToDevice));
-    updateIndices << <blockNum, threadNum >> > (_numParticle, (int*)d_memTrunk + 2 * _numParticle, d_indexTrans, d_indices);
+    updateIndices << <blockNum, threadNum >> > (_numParticle, scratchIndices, d_indexTrans, d_indices);
 
     ////////////////////////////////////////////////////////////////////////////////////////
     /////////////////////////////////END_SORT///////////////////////////////////////////////
@@ -351,29 +342,29 @@ void Particles::reorder() {
     const unsigned int threadNum = 512;
     const unsigned int blockNum = (_numParticle + threadNum - 1) / threadNum;
 
-    CUDA_SAFE_CALL(cudaMemcpy(d_memTrunk, d_maxPsi, sizeof(T) * _numParticle, cudaMemcpyDeviceToDevice));
-    gather1D << <blockNum, threadNum >> > (_numParticle, (const int*)d_indexTrans, d_memTrunk, d_maxPsi);
+    auto* reorderScratch = reinterpret_cast<T*>(d_sortScratch);
+    CUDA_SAFE_CALL(cudaMemcpy(reorderScratch, d_maxPsi, sizeof(T) * _numParticle, cudaMemcpyDeviceToDevice));
+    gather1D << <blockNum, threadNum >> > (_numParticle, (const int*)d_indexTrans, reorderScratch, d_maxPsi);
 
-    CUDA_SAFE_CALL(cudaMemcpy(d_memTrunk, d_g, sizeof(T) * _numParticle, cudaMemcpyDeviceToDevice));
-    gather1D << <blockNum, threadNum >> > (_numParticle, (const int*)d_indexTrans, d_memTrunk, d_g);
+    CUDA_SAFE_CALL(cudaMemcpy(reorderScratch, d_g, sizeof(T) * _numParticle, cudaMemcpyDeviceToDevice));
+    gather1D << <blockNum, threadNum >> > (_numParticle, (const int*)d_indexTrans, reorderScratch, d_g);
 
-    CUDA_SAFE_CALL(cudaMemcpy(d_memTrunk, d_alpha, sizeof(T) * _numParticle, cudaMemcpyDeviceToDevice));
-    gather1D << <blockNum, threadNum >> > (_numParticle, (const int*)d_indexTrans, d_memTrunk, d_alpha);
+    CUDA_SAFE_CALL(cudaMemcpy(reorderScratch, d_alpha, sizeof(T) * _numParticle, cudaMemcpyDeviceToDevice));
+    gather1D << <blockNum, threadNum >> > (_numParticle, (const int*)d_indexTrans, reorderScratch, d_alpha);
 
     CUDA_SAFE_CALL(cudaMemset(cell_id, 0, sizeof(unsigned long long) * _numParticle));
 
 
 
-    updateColor << <blockNum, threadNum >> > (_numParticle, d_phase_C, d_color);
-
     cal_cellId << <blockNum, threadNum >> > (_numParticle, one_over_dx, _dmasks, d_orderedPos, cell_id);
 
     sort_by_offsets(blockNum, threadNum);
 
-    // position
-    CUDA_SAFE_CALL(cudaMemcpy(d_pos, d_orderedPos, sizeof(vector3T) * _numParticle, cudaMemcpyDeviceToDevice));
-
-    gather3D << <blockNum, threadNum >> > (_numParticle, (const int*)d_indexTrans, d_pos, d_orderedPos);
+    // Gather into the inactive position buffer, then flip roles. d_pos keeps
+    // the pre-sort output order (matching GUI d_color when enabled), while
+    // d_orderedPos becomes the simulation's newly sorted position array.
+    gather3D << <blockNum, threadNum >> > (_numParticle, (const int*)d_indexTrans, d_orderedPos, d_pos);
+    std::swap(d_pos, d_orderedPos);
 
 
 }
